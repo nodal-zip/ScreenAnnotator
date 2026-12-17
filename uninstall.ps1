@@ -46,13 +46,14 @@ $gBL      = [char]0x2570
 $gBR      = [char]0x256F
 $gCheck   = [char]0x2713
 $gDot     = [char]0x00B7
+$gDiamond = [char]0x25C6
 
-$cBorder  = @(63, 63, 70)     # #3F3F46
-$cMuted   = @(161, 161, 170)  # #A1A1AA
-$cFg      = @(244, 244, 245)  # #F4F4F5
-$cCyan    = @(56, 189, 248)   # #38BDF8
-$cIce     = @(224, 242, 254)  # #E0F2FE
-$cEmerald = @(52, 211, 153)   # #34D399
+$cBorder  = @(52, 56, 65)     # Card border
+$cMuted   = @(148, 154, 165)  # Muted labels
+$cFg      = @(244, 244, 246)  # Primary foreground
+$cWhite   = @(255, 255, 255)  # Pure White
+$cGold    = @(230, 201, 143)  # Champagne Gold
+$cEmerald = @(74, 222, 128)   # Soft Emerald
 
 function Get-Rgb {
     param($C)
@@ -78,7 +79,7 @@ $bCol = Get-Rgb $cBorder
 
 Write-Host ""
 Write-Host ("  " + $bCol + $gTL + (([string]$gLightH) * $innerW) + $gTR + "$esc[0m")
-Write-BoxLine -Inner ("  $esc[1m" + (Get-Rgb $cIce) + "ScreenAnnotator Uninstaller" + "$esc[0m") -InnerW $innerW
+Write-BoxLine -Inner ("  " + (Get-Rgb $cGold) + $gDiamond + "$esc[0m  $esc[1m" + (Get-Rgb $cWhite) + "ScreenAnnotator Uninstaller" + "$esc[0m") -InnerW $innerW
 Write-Host ("  " + $bCol + $gVert + (([string]$gLightH) * $innerW) + $gVert + "$esc[0m")
 
 # 1. Stop running ScreenAnnotator processes
@@ -142,5 +143,5 @@ if (Test-Path $AppDir) {
 }
 
 Write-Host ""
-Write-Host ("  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m  " + (Get-Rgb $cFg) + "ScreenAnnotator uninstalled  " + (Get-Rgb $cBorder) + "|  " + (Get-Rgb $cCyan) + "Ritik Mishra$esc[0m")
+Write-Host ("  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m  " + (Get-Rgb $cFg) + "ScreenAnnotator uninstalled  " + (Get-Rgb $cBorder) + "|  " + "$esc[1m" + (Get-Rgb $cWhite) + "Ritik Mishra$esc[0m")
 Write-Host ""
