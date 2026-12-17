@@ -1,0 +1,30 @@
+{
+  "hotkey": "ctrl+shift+a",
+  "auto_save": true,
+  "theme": "light",
+  "fill_mode": "none",
+  "last_tool": "pen",
+  "last_brush": "pen",
+  "last_shape": "rect",
+  "last_color": "#DC2626",
+  "last_width": 4,
+  "recent_colors": [],
+  "sites": [
+    {
+      "name": "Gemini",
+      "url": "https://gemini.google.com"
+    },
+    {
+      "name": "Google AI Mode",
+      "url": "https://www.google.com/search?udm=50"
+    },
+    {
+      "name": "Google Lens",
+      "url": "https://lens.google.com"
+    },
+    {
+      "name": "ChatGPT",
+      "url": "https://chatgpt.com"
+    }
+  ]
+}
