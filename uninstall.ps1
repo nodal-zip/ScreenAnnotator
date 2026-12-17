@@ -1,13 +1,87 @@
 $ErrorActionPreference = "Stop"
+
 $esc = [char]27
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-$cCheck = [char]0x2714
+
+$isInteractive = $false
+try {
+    $isInteractive = (-not [Console]::IsOutputRedirected) -and ($Host.UI -ne $null)
+} catch {
+    $isInteractive = $false
+}
+
+if ($isInteractive) {
+    try {
+        $vtCode = @"
+using System;
+using System.Runtime.InteropServices;
+public static class SaVtUninstall {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    public static void Enable() {
+        IntPtr h = GetStdHandle(-11);
+        uint m;
+        if (GetConsoleMode(h, out m)) {
+            SetConsoleMode(h, m | 0x0004);
+        }
+    }
+}
+"@
+        if (-not ("SaVtUninstall" -as [type])) {
+            Add-Type -TypeDefinition $vtCode -ErrorAction SilentlyContinue | Out-Null
+        }
+        [SaVtUninstall]::Enable()
+    } catch {}
+}
+
+$gLightH  = [char]0x2500
+$gVert    = [char]0x2502
+$gTL      = [char]0x256D
+$gTR      = [char]0x256E
+$gBL      = [char]0x2570
+$gBR      = [char]0x256F
+$gCheck   = [char]0x2713
+$gDot     = [char]0x00B7
+
+$cBorder  = @(63, 63, 70)     # #3F3F46
+$cMuted   = @(161, 161, 170)  # #A1A1AA
+$cFg      = @(244, 244, 245)  # #F4F4F5
+$cCyan    = @(56, 189, 248)   # #38BDF8
+$cIce     = @(224, 242, 254)  # #E0F2FE
+$cEmerald = @(52, 211, 153)   # #34D399
+
+function Get-Rgb {
+    param($C)
+    return "$esc[38;2;$($C[0]);$($C[1]);$($C[2])m"
+}
+
+function Get-VisibleLength {
+    param([string]$Text)
+    if (-not $Text) { return 0 }
+    return ($Text -replace "$esc\[[0-9;?]*[ -/]*[@-~]", "").Length
+}
+
+function Write-BoxLine {
+    param([string]$Inner, [int]$InnerW)
+    $vis = Get-VisibleLength $Inner
+    $pad = [Math]::Max(0, $InnerW - $vis)
+    $bCol = Get-Rgb $cBorder
+    Write-Host ("  " + $bCol + $gVert + "$esc[0m" + $Inner + (" " * $pad) + $bCol + $gVert + "$esc[0m")
+}
+
+$innerW = 58
+$bCol = Get-Rgb $cBorder
 
 Write-Host ""
-Write-Host "  $esc[38;5;75mScreenAnnotator Uninstaller$esc[0m"
-Write-Host "  $esc[38;5;245m--------------------------$esc[0m"
+Write-Host ("  " + $bCol + $gTL + (([string]$gLightH) * $innerW) + $gTR + "$esc[0m")
+Write-BoxLine -Inner ("  $esc[1m" + (Get-Rgb $cIce) + "ScreenAnnotator Uninstaller" + "$esc[0m") -InnerW $innerW
+Write-Host ("  " + $bCol + $gVert + (([string]$gLightH) * $innerW) + $gVert + "$esc[0m")
 
-# 1. Stop only running ScreenAnnotator processes
+# 1. Stop running ScreenAnnotator processes
 $stoppedCount = 0
 try {
     $procs = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue
@@ -21,19 +95,21 @@ try {
         Start-Sleep -Milliseconds 350
     }
 } catch {}
-Write-Host "  $esc[38;5;82m$cCheck$esc[0m Stopped running background instances ($stoppedCount)"
+Write-BoxLine -Inner ("  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m  " + (Get-Rgb $cFg) + "Stopped running instances ($stoppedCount)" + "$esc[0m") -InnerW $innerW
 
 # 2. Remove Startup shortcut
 $startupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
 $lnkPath = Join-Path $startupDir "ScreenAnnotator.lnk"
 if (Test-Path $lnkPath) {
     Remove-Item -Path $lnkPath -Force -ErrorAction SilentlyContinue
-    Write-Host "  $esc[38;5;82m$cCheck$esc[0m Removed Windows Startup shortcut"
+    Write-BoxLine -Inner ("  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m  " + (Get-Rgb $cFg) + "Removed Windows Startup shortcut" + "$esc[0m") -InnerW $innerW
 } else {
-    Write-Host "  $esc[38;5;245m-$esc[0m Windows Startup shortcut not present"
+    Write-BoxLine -Inner ("  " + (Get-Rgb $cMuted) + $gDot + "$esc[0m  " + (Get-Rgb $cMuted) + "Windows Startup shortcut not present" + "$esc[0m") -InnerW $innerW
 }
 
-# 3. Prompt before deleting %LOCALAPPDATA%\ScreenAnnotator (preserving Captures by default)
+Write-Host ("  " + $bCol + $gBL + (([string]$gLightH) * $innerW) + $gBR + "$esc[0m")
+
+# 3. Prompt before deleting %LOCALAPPDATA%\ScreenAnnotator (keep Captures by default)
 $AppDir = Join-Path $env:LOCALAPPDATA "ScreenAnnotator"
 if (Test-Path $AppDir) {
     Write-Host ""
@@ -53,18 +129,18 @@ if (Test-Path $AppDir) {
 
         if ($wipeAll) {
             Remove-Item -Path $AppDir -Recurse -Force -ErrorAction SilentlyContinue
-            Write-Host "  $esc[38;5;82m$cCheck$esc[0m Removed $AppDir completely"
+            Write-Host ("  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m  " + (Get-Rgb $cFg) + "Removed $AppDir completely$esc[0m")
         } else {
             Get-ChildItem -Path $AppDir -Force | Where-Object { $_.Name -ne "Captures" } | ForEach-Object {
                 Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
             }
-            Write-Host "  $esc[38;5;82m$cCheck$esc[0m Removed app files (kept $capturesDir)"
+            Write-Host ("  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m  " + (Get-Rgb $cFg) + "Removed app files (kept $capturesDir)$esc[0m")
         }
     } else {
-        Write-Host "  $esc[38;5;245m-$esc[0m Kept $AppDir"
+        Write-Host ("  " + (Get-Rgb $cMuted) + $gDot + "$esc[0m  " + (Get-Rgb $cMuted) + "Kept $AppDir$esc[0m")
     }
 }
 
 Write-Host ""
-Write-Host "  $esc[38;5;82m$cCheck$esc[0m ScreenAnnotator uninstalled. | Built by Ritik Mishra"
+Write-Host ("  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m  " + (Get-Rgb $cFg) + "ScreenAnnotator uninstalled  " + (Get-Rgb $cBorder) + "|  " + (Get-Rgb $cCyan) + "Ritik Mishra$esc[0m")
 Write-Host ""

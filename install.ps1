@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$PreviewOnly
 )
 
@@ -12,12 +12,11 @@ if ($env:SA_PREVIEW_ONLY -eq "1") {
     $PreviewOnly = $true
 }
 
-# --- Terminal Encoding, VT Mode & Safe Cursor Restoration ---
+# --- Terminal Encoding, TrueColor VT Mode & Safe Cursor Management ---
 $esc = [char]27
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
-# Enable ANSI Virtual Terminal Processing on legacy Windows PowerShell 5.1 consoles
 $isInteractive = $false
 try {
     $isInteractive = (-not [Console]::IsOutputRedirected) -and ($Host.UI -ne $null)
@@ -27,10 +26,10 @@ try {
 
 if ($isInteractive) {
     try {
-        $vtType = @"
+        $vtCode = @"
 using System;
 using System.Runtime.InteropServices;
-public static class SaConsoleVt {
+public static class SaVtConsole {
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern IntPtr GetStdHandle(int nStdHandle);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -39,206 +38,524 @@ public static class SaConsoleVt {
     public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
     public static void Enable() {
         IntPtr h = GetStdHandle(-11);
-        uint mode;
-        if (GetConsoleMode(h, out mode)) {
-            SetConsoleMode(h, mode | 0x0004);
+        uint m;
+        if (GetConsoleMode(h, out m)) {
+            SetConsoleMode(h, m | 0x0004);
         }
     }
 }
 "@
-        if (-not ("SaConsoleVt" -as [type])) {
-            Add-Type -TypeDefinition $vtType -ErrorAction SilentlyContinue | Out-Null
+        if (-not ("SaVtConsole" -as [type])) {
+            Add-Type -TypeDefinition $vtCode -ErrorAction SilentlyContinue | Out-Null
         }
-        [SaConsoleVt]::Enable()
+        [SaVtConsole]::Enable()
     } catch {}
 }
 
-# Safe 7-bit ASCII constructors for Unicode box drawing & progress blocks (zero mojibake in PS 5.1)
-$cBlock  = [char]0x2588
-$cShade  = [char]0x2591
-$cCheck  = [char]0x2714
-$cCross  = [char]0x2718
-$cTL     = [char]0x256D
-$cTR     = [char]0x256E
-$cBL     = [char]0x2570
-$cBR     = [char]0x256F
-$cH      = [char]0x2500
-$cV      = [char]0x2502
-$spinFrames = @(
-    [char]0x280B, [char]0x2819, [char]0x2839, [char]0x2838,
-    [char]0x283C, [char]0x2834, [char]0x2826, [char]0x2827,
-    [char]0x2807, [char]0x280F
-)
+# --- Reliable Geometric Unicode Glyphs (constructed from hex, zero mojibake) ---
+$gBlock   = [char]0x2588
+$gUpper   = [char]0x2580
+$gLower   = [char]0x2584
+$gHeavyH  = [char]0x2501
+$gLightH  = [char]0x2500
+$gVert    = [char]0x2502
+$gTL      = [char]0x256D
+$gTR      = [char]0x256E
+$gBL      = [char]0x2570
+$gBR      = [char]0x256F
+$gOrb     = [char]0x25CF
+$gCircle  = [char]0x25CB
+$gDot     = [char]0x00B7
+$gCheck   = [char]0x2713
+$gCross   = [char]0x2715
+$gDiamond = [char]0x25C6
+
+# --- Minimal Dark TrueColor Palette ---
+$cBorder  = @(63, 63, 70)     # #3F3F46
+$cTrack   = @(82, 82, 91)     # #52525B
+$cMuted   = @(161, 161, 170)  # #A1A1AA
+$cFg      = @(244, 244, 245)  # #F4F4F5
+$cIndigo  = @(99, 102, 241)   # #6366F1
+$cCyan    = @(56, 189, 248)   # #38BDF8
+$cIce     = @(224, 242, 254)  # #E0F2FE
+$cEmerald = @(52, 211, 153)   # #34D399
+$cAmber   = @(251, 191, 36)   # #FBBF24
+$cRose    = @(251, 113, 133)  # #FB7185
+
+function Get-Rgb {
+    param($C)
+    return "$esc[38;2;$($C[0]);$($C[1]);$($C[2])m"
+}
+
+function Get-LerpRgb {
+    param($A, $B, [double]$T)
+    if ($T -lt 0.0) { $T = 0.0 }
+    if ($T -gt 1.0) { $T = 1.0 }
+    $r = [int][Math]::Round($A[0] + ($B[0] - $A[0]) * $T)
+    $g = [int][Math]::Round($A[1] + ($B[1] - $A[1]) * $T)
+    $b = [int][Math]::Round($A[2] + ($B[2] - $A[2]) * $T)
+    return @($r, $g, $b)
+}
+
+function Get-VisibleLength {
+    param([string]$Text)
+    if (-not $Text) { return 0 }
+    $stripped = $Text -replace "$esc\[[0-9;?]*[ -/]*[@-~]", ""
+    return $stripped.Length
+}
 
 function Get-TermWidth {
     try {
         $w = [Console]::WindowWidth
         if ($w -gt 20) { return $w }
     } catch {}
-    return 90
+    return 96
 }
 
-function Show-Banner {
-    $wideLines = @(
-        "  ____   ____ ____  _____ _____ _   _      _    _   _ _   _  ___ _____  _  _____ ___  ____  ",
-        " / ___| / ___|  _ \| ____| ____| \ | |    / \  | \ | | \ | |/ _ \_   _|/ \|_   _/ _ \|  _ \ ",
-        " \___ \| |   | |_) |  _| |  _| |  \| |   / _ \ |  \| |  \| | | | || | / _ \ | || | | | |_) |",
-        "  ___) | |___|  _ <| |___| |___| |\  |  / ___ \| |\  | |\  | |_| || |/ ___ \| || |_| |  _ < ",
-        " |____/ \____|_| \_\_____|_____|_| \_| /_/   \_\_| \_|_| \_|\___/ |_/_/   \_\_| \___/|_| \_\ "
-    )
-    $compactLines = @(
-        "  [ SCREEN ANNOTATOR ]",
-        "  Fast Windows Study Overlay"
-    )
-
-    $termW = Get-TermWidth
-    $useWide = ($termW -ge 94)
-    $lines = if ($useWide) { $wideLines } else { $compactLines }
-    $maxLen = 0
-    foreach ($l in $lines) {
-        if ($l.Length -gt $maxLen) { $maxLen = $l.Length }
+function Build-HalfBlockLogo {
+    # Crisp 3-row half-block bitmap for "SCREEN ANNOTATOR"
+    $glyphs = @{
+        "S" = @("0111", "1000", "0110", "0001", "0001", "1110")
+        "C" = @("0111", "1000", "1000", "1000", "1000", "0111")
+        "R" = @("1110", "1001", "1100", "1010", "1001", "1001")
+        "E" = @("1111", "1000", "1110", "1000", "1000", "1111")
+        "N" = @("1001", "1101", "1011", "1001", "1001", "1001")
+        "A" = @("0110", "1001", "1111", "1001", "1001", "1001")
+        "O" = @("0110", "1001", "1001", "1001", "1001", "0110")
+        "T" = @("11111", "00100", "00100", "00100", "00100", "00100")
+        " " = @("   ", "   ", "   ", "   ", "   ", "   ")
     }
-
-    if ($isInteractive) {
-        Clear-Host
-        Write-Host ""
-        # Moving horizontal shimmer wave across the banner (~20 frames, ~40ms/frame)
-        $frames = 20
-        for ($f = 0; $f -le $frames; $f++) {
-            $wavePos = ($f / [double]$frames) * ($maxLen + 16) - 8
-            Write-Host "$esc[2;1H" -NoNewline
-            foreach ($line in $lines) {
-                $sb = New-Object System.Text.StringBuilder
-                for ($i = 0; $i -lt $line.Length; $i++) {
-                    $ch = $line[$i]
-                    if ($ch -eq ' ') {
-                        [void]$sb.Append(' ')
-                        continue
-                    }
-                    $dist = [Math]::Abs($i - $wavePos)
-                    if ($dist -lt 2.2) {
-                        $c = 231  # Crisp white shimmer crest
-                    } elseif ($dist -lt 5.5) {
-                        $c = 51   # Bright cyan
-                    } elseif ($dist -lt 10.0) {
-                        $c = 75   # Sky blue
-                    } else {
-                        # Base horizontal indigo -> slate-blue -> cyan gradient
-                        $ratio = $i / [double][Math]::Max(1, $maxLen)
-                        if ($ratio -lt 0.33) { $c = 69 }
-                        elseif ($ratio -lt 0.66) { $c = 75 }
-                        else { $c = 39 }
-                    }
-                    [void]$sb.Append("$esc[38;5;${c}m$ch")
-                }
-                [void]$sb.Append("$esc[0m")
-                Write-Host $sb.ToString()
+    $word = "SCREEN ANNOTATOR"
+    $out = @("", "", "")
+    for ($idx = 0; $idx -lt $word.Length; $idx++) {
+        $ch = [string]$word[$idx]
+        $g = $glyphs[$ch]
+        $gw = $g[0].Length
+        for ($r = 0; $r -lt 3; $r++) {
+            $seg = ""
+            for ($c = 0; $c -lt $gw; $c++) {
+                $topOn = ($g[2 * $r][$c] -eq '1')
+                $botOn = ($g[2 * $r + 1][$c] -eq '1')
+                if ($topOn -and $botOn) { $seg += $gBlock }
+                elseif ($topOn) { $seg += $gUpper }
+                elseif ($botOn) { $seg += $gLower }
+                else { $seg += " " }
             }
-            Start-Sleep -Milliseconds 40
-        }
-    } else {
-        Write-Host ""
-        foreach ($line in $lines) {
-            Write-Host "$esc[38;5;75m$line$esc[0m"
+            $needGap = ($idx -lt ($word.Length - 1)) -and ($ch -ne " ") -and ([string]$word[$idx + 1] -ne " ")
+            if ($needGap) { $seg += " " }
+            $out[$r] += $seg
         }
     }
+    return $out
+}
 
-    # Typewriter reveal for author & subtitle
-    $subtitle = "  Built by Ritik Mishra   |   Windows Study Overlay"
-    if ($isInteractive) {
-        $prefix = "  "
-        Write-Host ""
-        Write-Host $prefix -NoNewline
-        $trimmed = $subtitle.TrimStart()
-        for ($i = 0; $i -lt $trimmed.Length; $i++) {
-            $ch = $trimmed[$i]
-            if ($i -ge 9 -and $i -lt 21) {
-                Write-Host "$esc[1;38;5;231m$ch$esc[0m" -NoNewline
+function Render-LogoLine {
+    param([string]$Line, [int]$RowIdx, [double]$WavePos, [int]$PadLeft)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append((" " * $PadLeft))
+    $len = [Math]::Max(1, $Line.Length)
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        $ch = $Line[$i]
+        if ($ch -eq ' ') {
+            [void]$sb.Append(' ')
+            continue
+        }
+        $baseT = $i / [double]$len
+        $rgb = Get-LerpRgb -A $cIndigo -B $cCyan -T $baseT
+        if ($WavePos -ge -10.0) {
+            # Diagonal specular beam: Indigo -> Cyan -> Ice-White -> Cyan -> Indigo
+            $diagCoord = $i - ($RowIdx * 3.0)
+            $dist = [Math]::Abs($diagCoord - $WavePos)
+            if ($dist -lt 7.5) {
+                $beamT = 1.0 - ($dist / 7.5)
+                $beamT = $beamT * $beamT
+                $rgb = Get-LerpRgb -A $rgb -B $cIce -T $beamT
+            }
+        }
+        [void]$sb.Append((Get-Rgb $rgb))
+        [void]$sb.Append($ch)
+    }
+    [void]$sb.Append("$esc[0m")
+    return $sb.ToString()
+}
+
+function Format-CenteredPlain {
+    param([string]$Rendered, [int]$AreaWidth)
+    $vis = Get-VisibleLength $Rendered
+    $left = [Math]::Max(0, [int][Math]::Floor(($AreaWidth - $vis) / 2.0))
+    return (" " * $left) + $Rendered
+}
+
+function Show-CinematicIntro {
+    param([int]$TermWidth)
+    $useWide = ($TermWidth -ge 84)
+    $logoLines = if ($useWide) { Build-HalfBlockLogo } else { @("  S C R E E N   A N N O T A T O R  ") }
+    $logoWidth = $logoLines[0].Length
+    $areaW = if ($useWide) { [Math]::Max($logoWidth + 4, [Math]::Min(92, $TermWidth)) } else { [Math]::Min(72, $TermWidth) }
+    $padLeft = [Math]::Max(2, [int][Math]::Floor(($areaW - $logoWidth) / 2.0))
+
+    $signature = "R  I  T  I  K     M  I  S  H  R  A"
+    $sublineText = "Built by Ritik Mishra   $gDot   Windows Study Overlay   $gDot   v1.0"
+    $cipherPool = @($gDot, $gCircle, $gDiamond, $gLightH, $gUpper)
+
+    # Row layout: row 2..4 (wide) or row 2 (narrow), hairline row, signature row, subline row
+    $logoStartRow = 2
+    $hairRow = $logoStartRow + $logoLines.Count + 1
+    $sigRow = $hairRow + 1
+    $subRow = $sigRow + 1
+
+    if (-not $isInteractive) {
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.AppendLine("")
+        for ($r = 0; $r -lt $logoLines.Count; $r++) {
+            [void]$sb.AppendLine((Render-LogoLine -Line $logoLines[$r] -RowIdx $r -WavePos -100.0 -PadLeft $padLeft))
+        }
+        [void]$sb.AppendLine("")
+        $rule = ([string]$gLightH) * ([Math]::Min(54, $areaW - 4))
+        [void]$sb.AppendLine((Format-CenteredPlain -Rendered ((Get-Rgb $cBorder) + $rule + "$esc[0m") -AreaWidth $areaW))
+        [void]$sb.AppendLine((Format-CenteredPlain -Rendered ("$esc[1m" + (Get-Rgb $cIce) + $signature + "$esc[0m") -AreaWidth $areaW))
+        [void]$sb.AppendLine((Format-CenteredPlain -Rendered ((Get-Rgb $cMuted) + $sublineText + "$esc[0m") -AreaWidth $areaW))
+        [void]$sb.AppendLine("")
+        [Console]::Write($sb.ToString())
+        return ($subRow + 2)
+    }
+
+    # Clear once and reserve header area
+    [Console]::Write("$esc[2J$esc[H$esc[?25l")
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    # Phase 1: Specular diagonal light wave across logo (~26 frames @ ~30ms)
+    $waveFrames = 26
+    for ($f = 0; $f -le $waveFrames; $f++) {
+        $frameStart = $sw.ElapsedMilliseconds
+        $wavePos = if ($f -eq $waveFrames) { -100.0 } else { -8.0 + ($f / [double]$waveFrames) * ($logoWidth + 20.0) }
+        $sb = New-Object System.Text.StringBuilder
+        for ($r = 0; $r -lt $logoLines.Count; $r++) {
+            [void]$sb.Append("$esc[$($logoStartRow + $r);1H")
+            [void]$sb.Append((Render-LogoLine -Line $logoLines[$r] -RowIdx $r -WavePos $wavePos -PadLeft $padLeft))
+            [void]$sb.Append("$esc[K")
+        }
+        [Console]::Write($sb.ToString())
+        $waitMs = 30 - ($sw.ElapsedMilliseconds - $frameStart)
+        if ($waitMs -gt 2) { Start-Sleep -Milliseconds ([int]$waitMs) }
+    }
+
+    # Phase 2: Expanding center accent hairline (~10 frames @ ~28ms)
+    $maxRuleW = [Math]::Min(54, $areaW - 6)
+    $hairFrames = 10
+    for ($f = 1; $f -le $hairFrames; $f++) {
+        $frameStart = $sw.ElapsedMilliseconds
+        $curW = [int][Math]::Max(2, [Math]::Round(($f / [double]$hairFrames) * $maxRuleW))
+        $ruleSb = New-Object System.Text.StringBuilder
+        for ($c = 0; $c -lt $curW; $c++) {
+            $t = [Math]::Abs(($c / [double][Math]::Max(1, $curW - 1)) - 0.5) * 2.0
+            $rgb = Get-LerpRgb -A $cCyan -B $cBorder -T $t
+            [void]$ruleSb.Append((Get-Rgb $rgb))
+            [void]$ruleSb.Append($gLightH)
+        }
+        [void]$ruleSb.Append("$esc[0m")
+        $centeredRule = Format-CenteredPlain -Rendered $ruleSb.ToString() -AreaWidth $areaW
+        [Console]::Write("$esc[$hairRow;1H$centeredRule$esc[K")
+        $waitMs = 28 - ($sw.ElapsedMilliseconds - $frameStart)
+        if ($waitMs -gt 2) { Start-Sleep -Milliseconds ([int]$waitMs) }
+    }
+
+    # Phase 3: Cipher-decode lock-in reveal for "R I T I K   M I S H R A" (~20 frames @ ~32ms)
+    $sigFrames = 20
+    for ($f = 0; $f -le $sigFrames; $f++) {
+        $frameStart = $sw.ElapsedMilliseconds
+        $lockedCount = [int][Math]::Floor(($f / [double]$sigFrames) * $signature.Length)
+        $sigSb = New-Object System.Text.StringBuilder
+        for ($i = 0; $i -lt $signature.Length; $i++) {
+            $targetCh = $signature[$i]
+            if ($targetCh -eq ' ') {
+                [void]$sigSb.Append(' ')
+                continue
+            }
+            if ($i -lt $lockedCount) {
+                $t = $i / [double][Math]::Max(1, $signature.Length - 1)
+                $rgb = Get-LerpRgb -A $cIce -B $cCyan -T ($t * 0.65)
+                [void]$sigSb.Append("$esc[1m" + (Get-Rgb $rgb) + $targetCh + "$esc[0m")
+            } elseif ($i -eq $lockedCount) {
+                [void]$sigSb.Append("$esc[1m" + (Get-Rgb $cFg) + $targetCh + "$esc[0m")
             } else {
-                Write-Host "$esc[38;5;249m$ch$esc[0m" -NoNewline
+                $glyph = $cipherPool[($i + $f) % $cipherPool.Count]
+                [void]$sigSb.Append((Get-Rgb $cTrack) + $glyph + "$esc[0m")
             }
-            if ($i % 2 -eq 0) { Start-Sleep -Milliseconds 14 }
         }
-        Write-Host "  "
-        Write-Host ""
-    } else {
-        Write-Host ""
-        Write-Host "$esc[38;5;249m$subtitle$esc[0m"
-        Write-Host ""
+        $centeredSig = Format-CenteredPlain -Rendered $sigSb.ToString() -AreaWidth $areaW
+
+        # Subtle settle of subline in final 6 frames
+        $subT = [Math]::Max(0.0, [Math]::Min(1.0, ($f - ($sigFrames - 6)) / 6.0))
+        $subRgb = Get-LerpRgb -A $cTrack -B $cMuted -T $subT
+        $centeredSub = Format-CenteredPlain -Rendered ((Get-Rgb $subRgb) + $sublineText + "$esc[0m") -AreaWidth $areaW
+
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append("$esc[$sigRow;1H$centeredSig$esc[K")
+        [void]$sb.Append("$esc[$subRow;1H$centeredSub$esc[K")
+        [Console]::Write($sb.ToString())
+        $waitMs = 32 - ($sw.ElapsedMilliseconds - $frameStart)
+        if ($waitMs -gt 2) { Start-Sleep -Milliseconds ([int]$waitMs) }
     }
+
+    return ($subRow + 2)
 }
 
-function Format-ProgressBar {
-    param([int]$Percent)
-    $width = 22
-    $filled = [int][Math]::Round(($Percent / 100.0) * $width)
-    if ($filled -lt 0) { $filled = 0 }
-    if ($filled -gt $width) { $filled = $width }
-    $empty = $width - $filled
-    $barFilled = ([string]$cBlock) * $filled
-    $barEmpty  = ([string]$cShade) * $empty
-    return "$esc[38;5;39m$barFilled$esc[38;5;239m$barEmpty$esc[0m"
+function Format-CardLine {
+    param([string]$InnerContent, [int]$InnerWidth, [int]$MarginLeft)
+    $vis = Get-VisibleLength $InnerContent
+    $pad = [Math]::Max(0, $InnerWidth - $vis)
+    $bCol = Get-Rgb $cBorder
+    return (" " * $MarginLeft) + $bCol + $gVert + "$esc[0m" + $InnerContent + (" " * $pad) + $bCol + $gVert + "$esc[0m"
 }
 
-function Write-StepLine {
+function Render-ProgressCard {
     param(
-        [int]$Step,
-        [int]$Total,
-        [string]$Label,
-        [int]$Percent,
-        [string]$IconStr,
-        [double]$ElapsedSec,
-        [switch]$Final
+        [int]$StartRow,
+        [int]$CardWidth,
+        [int]$MarginLeft,
+        [object[]]$Steps,
+        [int]$ActiveIdx,
+        [double]$DisplayPct,
+        [int]$FrameIdx
     )
-    $bar = Format-ProgressBar -Percent $Percent
-    $pctStr = ("{0,3}%" -f $Percent)
-    $timeStr = ("{0,4:N1}s" -f $ElapsedSec)
-    $line = "  $IconStr $esc[38;5;245m[$Step/$Total]$esc[0m $esc[38;5;255m$($Label.PadRight(36))$esc[0m $bar $esc[38;5;250m$pctStr$esc[0m $esc[38;5;243m($timeStr)$esc[0m"
-    if ($isInteractive) {
-        if ($Final) {
-            Write-Host "`r$line   "
+    $innerW = $CardWidth - 2
+    $bCol = Get-Rgb $cBorder
+    $topLine = (" " * $MarginLeft) + $bCol + $gTL + (([string]$gLightH) * $innerW) + $gTR + "$esc[0m"
+    $midRule = (" " * $MarginLeft) + $bCol + $gVert + (([string]$gLightH) * $innerW) + $gVert + "$esc[0m"
+    $botLine = (" " * $MarginLeft) + $bCol + $gBL + (([string]$gLightH) * $innerW) + $gBR + "$esc[0m"
+
+    $sb = New-Object System.Text.StringBuilder
+    $row = $StartRow
+
+    if ($isInteractive) { [void]$sb.Append("$esc[$row;1H") }
+    [void]$sb.Append($topLine)
+    if ($isInteractive) { [void]$sb.Append("$esc[K`n") } else { [void]$sb.AppendLine("") }
+    $row++
+
+    # 5 step rows
+    $orbPattern = @(0, 1, 2, 1)
+    $orbPos = $orbPattern[$FrameIdx % $orbPattern.Count]
+
+    for ($i = 0; $i -lt $Steps.Count; $i++) {
+        $st = $Steps[$i]
+        $status = $st.State
+        $label = $st.Label
+        $dur = $st.Elapsed
+
+        if ($status -eq "done") {
+            $prefix = "  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m   "
+            $lblCol = Get-Rgb $cFg
+            $rightStr = (Get-Rgb $cMuted) + ("{0,5:N1}s" -f $dur) + "$esc[0m"
+        } elseif ($status -eq "active") {
+            # Traveling pulse orb: ·●· (exact 6-col prefix alignment with ✓ and ○)
+            $orbSb = New-Object System.Text.StringBuilder
+            [void]$orbSb.Append("  ")
+            for ($o = 0; $o -lt 3; $o++) {
+                if ($o -eq $orbPos) {
+                    [void]$orbSb.Append((Get-Rgb $cCyan) + $gOrb + "$esc[0m")
+                } else {
+                    [void]$orbSb.Append((Get-Rgb $cIndigo) + $gDot + "$esc[0m")
+                }
+            }
+            [void]$orbSb.Append(" ")
+            $prefix = $orbSb.ToString()
+            $lblCol = "$esc[1m" + (Get-Rgb $cFg)
+            $rightStr = (Get-Rgb $cCyan) + ("{0,5:N1}s" -f $dur) + "$esc[0m"
         } else {
-            Write-Host "`r$line   " -NoNewline
+            $prefix = "  " + (Get-Rgb $cTrack) + $gCircle + "$esc[0m   "
+            $lblCol = Get-Rgb $cTrack
+            $rightStr = (Get-Rgb $cTrack) + "  --  " + "$esc[0m"
         }
-    } elseif ($Final) {
-        Write-Host $line
+
+        $maxLbl = $innerW - 18
+        if ($label.Length -gt $maxLbl) { $label = $label.Substring(0, $maxLbl - 3) + "..." }
+        $leftPart = $prefix + $lblCol + $label + "$esc[0m"
+        $gapLen = [Math]::Max(1, $innerW - (Get-VisibleLength $leftPart) - (Get-VisibleLength $rightStr) - 2)
+        $inner = $leftPart + (" " * $gapLen) + $rightStr + "  "
+
+        if ($isInteractive) { [void]$sb.Append("$esc[$row;1H") }
+        [void]$sb.Append((Format-CardLine -InnerContent $inner -InnerWidth $innerW -MarginLeft $MarginLeft))
+        if ($isInteractive) { [void]$sb.Append("$esc[K`n") } else { [void]$sb.AppendLine("") }
+        $row++
     }
+
+    # Separator
+    if ($isInteractive) { [void]$sb.Append("$esc[$row;1H") }
+    [void]$sb.Append($midRule)
+    if ($isInteractive) { [void]$sb.Append("$esc[K`n") } else { [void]$sb.AppendLine("") }
+    $row++
+
+    # Thin gradient progress bar (━ filled, ─ track) + right-aligned percentage
+    $barW = $innerW - 11
+    $pctClamped = [Math]::Max(0.0, [Math]::Min(100.0, $DisplayPct))
+    $filledCols = [int][Math]::Round(($pctClamped / 100.0) * $barW)
+    $glintPos = if ($pctClamped -lt 100.0 -and $filledCols -gt 2) { ($FrameIdx % [Math]::Max(1, $filledCols)) } else { -1 }
+
+    $barSb = New-Object System.Text.StringBuilder
+    [void]$barSb.Append("  ")
+    for ($b = 0; $b -lt $barW; $b++) {
+        if ($b -lt $filledCols) {
+            $t = $b / [double][Math]::Max(1, $barW - 1)
+            $rgb = Get-LerpRgb -A $cIndigo -B $cCyan -T $t
+            if ($glintPos -ge 0 -and [Math]::Abs($b - $glintPos) -le 1) {
+                $rgb = Get-LerpRgb -A $rgb -B $cIce -T (1.0 - [Math]::Abs($b - $glintPos) * 0.5)
+            }
+            [void]$barSb.Append((Get-Rgb $rgb) + $gHeavyH)
+        } else {
+            [void]$barSb.Append((Get-Rgb $cTrack) + $gLightH)
+        }
+    }
+    $pctText = ("{0,4}%" -f [int][Math]::Round($pctClamped))
+    [void]$barSb.Append("$esc[0m  " + (Get-Rgb $cIce) + $pctText + "$esc[0m  ")
+
+    if ($isInteractive) { [void]$sb.Append("$esc[$row;1H") }
+    [void]$sb.Append((Format-CardLine -InnerContent $barSb.ToString() -InnerWidth $innerW -MarginLeft $MarginLeft))
+    if ($isInteractive) { [void]$sb.Append("$esc[K`n") } else { [void]$sb.AppendLine("") }
+    $row++
+
+    if ($isInteractive) { [void]$sb.Append("$esc[$row;1H") }
+    [void]$sb.Append($botLine)
+    if ($isInteractive) { [void]$sb.Append("$esc[K") } else { [void]$sb.AppendLine("") }
+
+    [Console]::Write($sb.ToString())
 }
 
-function Invoke-TimedWait {
+function Invoke-StepAnimation {
     param(
-        [int]$Step,
-        [int]$Total,
-        [string]$Label,
-        [int]$StartPct,
-        [int]$EndPct,
-        [scriptblock]$PollCondition
+        [int]$StartRow,
+        [int]$CardWidth,
+        [int]$MarginLeft,
+        [object[]]$Steps,
+        [int]$StepIdx,
+        [double]$FromPct,
+        [double]$ToPct,
+        [scriptblock]$PollDone,
+        [int]$MinDurationMs = 280
     )
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $Steps[$StepIdx].State = "active"
+    $stepSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $dispPct = $FromPct
     $frame = 0
-    while (-not (& $PollCondition)) {
-        $spin = $spinFrames[$frame % $spinFrames.Count]
-        $pct = [int][Math]::Min($EndPct - 1, $StartPct + [Math]::Floor($sw.Elapsed.TotalSeconds * 4))
-        Write-StepLine -Step $Step -Total $Total -Label $Label -Percent $pct -IconStr "$esc[38;5;45m$spin$esc[0m" -ElapsedSec $sw.Elapsed.TotalSeconds
-        Start-Sleep -Milliseconds 70
-        $frame++
+
+    if (-not $isInteractive) {
+        while (-not (& $PollDone)) {
+            Start-Sleep -Milliseconds 60
+        }
+        $stepSw.Stop()
+        $Steps[$StepIdx].State = "done"
+        $Steps[$StepIdx].Elapsed = $stepSw.Elapsed.TotalSeconds
+        return $ToPct
     }
-    $sw.Stop()
-    Write-StepLine -Step $Step -Total $Total -Label $Label -Percent $EndPct -IconStr "$esc[38;5;82m$cCheck$esc[0m" -ElapsedSec $sw.Elapsed.TotalSeconds -Final
+
+    while ($true) {
+        $frameStart = $stepSw.ElapsedMilliseconds
+        $isDone = (& $PollDone) -and ($stepSw.ElapsedMilliseconds -ge $MinDurationMs)
+        $Steps[$StepIdx].Elapsed = $stepSw.Elapsed.TotalSeconds
+
+        if ($isDone) {
+            # Ease displayPct smoothly to ToPct before locking step
+            $dispPct = $dispPct + ($ToPct - $dispPct) * 0.45
+            if ([Math]::Abs($ToPct - $dispPct) -lt 0.6) {
+                $dispPct = $ToPct
+                $Steps[$StepIdx].State = "done"
+                Render-ProgressCard -StartRow $StartRow -CardWidth $CardWidth -MarginLeft $MarginLeft -Steps $Steps -ActiveIdx $StepIdx -DisplayPct $dispPct -FrameIdx $frame
+                break
+            }
+        } else {
+            # Smooth asymptotic approach to ToPct - 2 while task runs
+            $target = $ToPct - 2.0
+            $dispPct = $dispPct + ($target - $dispPct) * 0.08
+        }
+
+        Render-ProgressCard -StartRow $StartRow -CardWidth $CardWidth -MarginLeft $MarginLeft -Steps $Steps -ActiveIdx $StepIdx -DisplayPct $dispPct -FrameIdx $frame
+        $frame++
+        $sleepMs = 30 - ($stepSw.ElapsedMilliseconds - $frameStart)
+        if ($sleepMs -gt 2) { Start-Sleep -Milliseconds ([int]$sleepMs) }
+    }
+    $stepSw.Stop()
+    return $ToPct
 }
 
-function Invoke-PreviewStep {
-    param([int]$Step, [int]$Total, [string]$Label, [int]$StartPct, [int]$EndPct)
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $ticks = 5
-    for ($t = 0; $t -lt $ticks; $t++) {
-        $spin = $spinFrames[$t % $spinFrames.Count]
-        $pct = [int]($StartPct + (($EndPct - $StartPct) * ($t / [double]$ticks)))
-        Write-StepLine -Step $Step -Total $Total -Label $Label -Percent $pct -IconStr "$esc[38;5;45m$spin$esc[0m" -ElapsedSec $sw.Elapsed.TotalSeconds
-        if ($isInteractive) { Start-Sleep -Milliseconds 65 }
+function Show-CompletionCard {
+    param(
+        [int]$StartRow,
+        [int]$CardWidth,
+        [int]$MarginLeft,
+        [string]$AppDir,
+        [switch]$IsPreview
+    )
+    $innerW = $CardWidth - 2
+    $bCol = Get-Rgb $cBorder
+    $topLine = (" " * $MarginLeft) + $bCol + $gTL + (([string]$gLightH) * $innerW) + $gTR + "$esc[0m"
+    $midRule = (" " * $MarginLeft) + $bCol + $gVert + (([string]$gLightH) * $innerW) + $gVert + "$esc[0m"
+    $botLine = (" " * $MarginLeft) + $bCol + $gBL + (([string]$gLightH) * $innerW) + $gBR + "$esc[0m"
+
+    $statusVal = if ($IsPreview) { "Preview Complete (No files modified)" } else { "Ready in background" }
+    $rows = @(
+        @{ k = "Status";     v = $statusVal; col = $cEmerald },
+        @{ k = "Path";       v = $AppDir;    col = $cFg },
+        @{ k = "Shortcut";   v = "Ctrl + Shift + A"; col = $cCyan },
+        @{ k = "Auto-Start"; v = "Enabled on Windows boot"; col = $cFg },
+        @{ k = "Update";     v = "Re-run the same command anytime"; col = $cMuted }
+    )
+
+    $sb = New-Object System.Text.StringBuilder
+    $r = $StartRow
+    # Clear old card area smoothly in interactive mode
+    if ($isInteractive) {
+        for ($clr = 0; $clr -lt 11; $clr++) {
+            [void]$sb.Append("$esc[$($StartRow + $clr);1H$esc[K")
+        }
+        [void]$sb.Append("$esc[$r;1H")
     }
-    $sw.Stop()
-    Write-StepLine -Step $Step -Total $Total -Label $Label -Percent $EndPct -IconStr "$esc[38;5;82m$cCheck$esc[0m" -ElapsedSec $sw.Elapsed.TotalSeconds -Final
+    [void]$sb.Append($topLine)
+    if ($isInteractive) { [void]$sb.Append("`n") } else { [void]$sb.AppendLine("") }
+    $r++
+
+    $hdr = "  " + (Get-Rgb $cEmerald) + $gCheck + "$esc[0m  " + "$esc[1m" + (Get-Rgb $cFg) + "ScreenAnnotator Installed" + "$esc[0m"
+    if ($IsPreview) {
+        $hdr = "  " + (Get-Rgb $cCyan) + $gDiamond + "$esc[0m  " + "$esc[1m" + (Get-Rgb $cFg) + "ScreenAnnotator Preview" + "$esc[0m"
+    }
+    if ($isInteractive) { [void]$sb.Append("$esc[$r;1H") }
+    [void]$sb.Append((Format-CardLine -InnerContent $hdr -InnerWidth $innerW -MarginLeft $MarginLeft))
+    if ($isInteractive) { [void]$sb.Append("`n") } else { [void]$sb.AppendLine("") }
+    $r++
+
+    if ($isInteractive) { [void]$sb.Append("$esc[$r;1H") }
+    [void]$sb.Append($midRule)
+    if ($isInteractive) { [void]$sb.Append("`n") } else { [void]$sb.AppendLine("") }
+    $r++
+
+    foreach ($item in $rows) {
+        $kStr = $item.k.PadRight(11)
+        $vStr = $item.v
+        $maxV = $innerW - 18
+        if ($vStr.Length -gt $maxV) {
+            $vStr = "..." + $vStr.Substring($vStr.Length - ($maxV - 3))
+        }
+        $content = "  " + (Get-Rgb $cMuted) + $kStr + "$esc[0m  " + (Get-Rgb $item.col) + $vStr + "$esc[0m"
+        if ($isInteractive) { [void]$sb.Append("$esc[$r;1H") }
+        [void]$sb.Append((Format-CardLine -InnerContent $content -InnerWidth $innerW -MarginLeft $MarginLeft))
+        if ($isInteractive) { [void]$sb.Append("`n") } else { [void]$sb.AppendLine("") }
+        $r++
+    }
+
+    if ($isInteractive) { [void]$sb.Append("$esc[$r;1H") }
+    [void]$sb.Append($midRule)
+    if ($isInteractive) { [void]$sb.Append("`n") } else { [void]$sb.AppendLine("") }
+    $r++
+
+    $footerText = "  " + (Get-Rgb $cIce) + "ScreenAnnotator" + "$esc[0m  " + (Get-Rgb $cBorder) + "|" + "$esc[0m  " + (Get-Rgb $cMuted) + "Crafted by " + "$esc[0m" + "$esc[1m" + (Get-Rgb $cCyan) + "Ritik Mishra" + "$esc[0m"
+    if ($isInteractive) { [void]$sb.Append("$esc[$r;1H") }
+    [void]$sb.Append((Format-CardLine -InnerContent $footerText -InnerWidth $innerW -MarginLeft $MarginLeft))
+    if ($isInteractive) { [void]$sb.Append("`n") } else { [void]$sb.AppendLine("") }
+    $r++
+
+    if ($isInteractive) { [void]$sb.Append("$esc[$r;1H") }
+    [void]$sb.Append($botLine)
+    [void]$sb.Append("`n`n")
+    [Console]::Write($sb.ToString())
 }
 
 function Find-RealPython {
@@ -273,63 +590,39 @@ function Find-RealPython {
     return $null
 }
 
-function Show-CompletionCard {
-    param([string]$AppDir, [switch]$IsPreview)
-    $innerW = 58
-    $top = "$cTL" + (([string]$cH) * $innerW) + "$cTR"
-    $bot = "$cBL" + (([string]$cH) * $innerW) + "$cBR"
-    $rows = @(
-        @{ k = "Status";      v = $(if ($IsPreview) { "Preview Complete (No files modified)" } else { "Installed & Running Silently" }) },
-        @{ k = "Install Dir"; v = $AppDir },
-        @{ k = "Shortcut";    v = "Ctrl+Shift+A  (Esc to close)" },
-        @{ k = "Auto-Start";  v = "Enabled on Windows Boot" },
-        @{ k = "Mode";        v = "System Tray Background App" },
-        @{ k = "Update Tip";  v = "Re-run the same command anytime to update" }
-    )
-
-    Write-Host ""
-    Write-Host "  $esc[38;5;75m$top$esc[0m"
-    foreach ($r in $rows) {
-        $label = $r.k.PadRight(12)
-        $val = $r.v
-        $maxVal = $innerW - 17
-        if ($val.Length -gt $maxVal) {
-            $val = "..." + $val.Substring($val.Length - ($maxVal - 3))
-        }
-        $padLen = [Math]::Max(0, $innerW - (16 + $val.Length))
-        $pad = " " * $padLen
-        Write-Host "  $esc[38;5;75m$cV$esc[0m $esc[38;5;249m$label$esc[0m$esc[38;5;243m:$esc[0m $esc[38;5;255m$val$esc[0m$pad $esc[38;5;75m$cV$esc[0m"
-    }
-    Write-Host "  $esc[38;5;75m$bot$esc[0m"
-    Write-Host ""
-    Write-Host "  $esc[38;5;82m$cCheck$esc[0m $esc[38;5;255mEnjoy ScreenAnnotator | Built by Ritik Mishra$esc[0m"
-    Write-Host ""
-}
-
-# --- Main Installer Flow ---
+# --- Main Installer Execution ---
 $AppDir = Join-Path $env:LOCALAPPDATA "ScreenAnnotator"
 $TempRoot = Join-Path $env:TEMP ("ScreenAnnotator_dl_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 
 try {
-    if ($isInteractive) {
-        Write-Host "$esc[?25l" -NoNewline
-    }
+    $termW = Get-TermWidth
+    $cardW = if ($termW -ge 84) { 70 } else { [Math]::Max(48, $termW - 4) }
+    $marginL = if ($termW -ge 84) { [Math]::Max(2, [int][Math]::Floor(([Math]::Min(92, $termW) - $cardW) / 2.0)) } else { 2 }
 
-    Show-Banner
+    $cardStartRow = Show-CinematicIntro -TermWidth $termW
+
+    $steps = @(
+        [PSCustomObject]@{ Label = "Check Python 3.12 runtime";          State = "pending"; Elapsed = 0.0 },
+        [PSCustomObject]@{ Label = "Download ScreenAnnotator archive";   State = "pending"; Elapsed = 0.0 },
+        [PSCustomObject]@{ Label = "Sync files to LocalAppData";         State = "pending"; Elapsed = 0.0 },
+        [PSCustomObject]@{ Label = "Create .venv & install packages";    State = "pending"; Elapsed = 0.0 },
+        [PSCustomObject]@{ Label = "Configure Auto-Start & launch";      State = "pending"; Elapsed = 0.0 }
+    )
 
     if ($PreviewOnly) {
-        Invoke-PreviewStep -Step 1 -Total 5 -Label "Checking Python runtime"          -StartPct 0  -EndPct 20
-        Invoke-PreviewStep -Step 2 -Total 5 -Label "Downloading ScreenAnnotator"      -StartPct 20 -EndPct 45
-        Invoke-PreviewStep -Step 3 -Total 5 -Label "Syncing files cleanly"            -StartPct 45 -EndPct 65
-        Invoke-PreviewStep -Step 4 -Total 5 -Label "Setting up isolated environment"  -StartPct 65 -EndPct 90
-        Invoke-PreviewStep -Step 5 -Total 5 -Label "Configuring Auto-Start & launch"  -StartPct 90 -EndPct 100
-        Show-CompletionCard -AppDir $AppDir -IsPreview
+        $pct = 0.0
+        $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 0 -FromPct $pct -ToPct 20.0 -MinDurationMs 360 -PollDone { $true }
+        $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 1 -FromPct $pct -ToPct 42.0 -MinDurationMs 420 -PollDone { $true }
+        $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 2 -FromPct $pct -ToPct 64.0 -MinDurationMs 340 -PollDone { $true }
+        $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 3 -FromPct $pct -ToPct 88.0 -MinDurationMs 480 -PollDone { $true }
+        $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 4 -FromPct $pct -ToPct 100.0 -MinDurationMs 340 -PollDone { $true }
+        Show-CompletionCard -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -AppDir $AppDir -IsPreview
         exit 0
     }
 
-    # [1/5] Check Python runtime (install via winget if missing)
-    $sw1 = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-StepLine -Step 1 -Total 5 -Label "Checking Python runtime" -Percent 5 -IconStr "$esc[38;5;45m$($spinFrames[0])$esc[0m" -ElapsedSec 0.0
+    $pct = 0.0
+
+    # [1/5] Check Python 3.12 runtime (auto-install via winget if missing)
     $pyExe = Find-RealPython
     if (-not $pyExe) {
         $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
@@ -340,7 +633,7 @@ try {
         $wgProc = Start-Process -FilePath $winget.Source `
             -ArgumentList "install --id Python.Python.3.12 -e --silent --accept-package-agreements --accept-source-agreements" `
             -PassThru -NoNewWindow -RedirectStandardOutput $wgLog -RedirectStandardError ($wgLog + ".err")
-        Invoke-TimedWait -Step 1 -Total 5 -Label "Installing Python 3.12 (winget)" -StartPct 5 -EndPct 20 -PollCondition { $wgProc.HasExited }
+        $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 0 -FromPct $pct -ToPct 20.0 -PollDone { $wgProc.HasExited }
         if ($wgProc.ExitCode -ne 0) {
             throw "winget Python install failed (exit $($wgProc.ExitCode))."
         }
@@ -349,21 +642,20 @@ try {
         $env:PATH = "$machinePath;$userPath"
         $pyExe = Find-RealPython
         if (-not $pyExe) {
-            throw "Python 3.12 was installed but python.exe could not be located. Please restart terminal and re-run."
+            throw "Python 3.12 was installed but python.exe could not be located. Restart terminal and re-run."
         }
     } else {
-        $sw1.Stop()
-        Write-StepLine -Step 1 -Total 5 -Label "Checking Python runtime" -Percent 20 -IconStr "$esc[38;5;82m$cCheck$esc[0m" -ElapsedSec $sw1.Elapsed.TotalSeconds -Final
+        $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 0 -FromPct $pct -ToPct 20.0 -MinDurationMs 220 -PollDone { $true }
     }
 
-    # [2/5] Download repository archive from GitHub
+    # [2/5] Download ScreenAnnotator archive (async WebClient)
     New-Item -ItemType Directory -Path $TempRoot -Force | Out-Null
     $zipUrl = "https://github.com/$Repo/archive/refs/heads/$Branch.zip"
     $zipPath = Join-Path $TempRoot "repo.zip"
     $wc = New-Object System.Net.WebClient
     $wc.Headers.Add("User-Agent", "ScreenAnnotator-Installer/1.0")
     $dlTask = $wc.DownloadFileTaskAsync($zipUrl, $zipPath)
-    Invoke-TimedWait -Step 2 -Total 5 -Label "Downloading ScreenAnnotator" -StartPct 20 -EndPct 45 -PollCondition { $dlTask.IsCompleted }
+    $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 1 -FromPct $pct -ToPct 42.0 -PollDone { $dlTask.IsCompleted }
     if ($dlTask.IsFaulted) {
         throw "Download failed from ${zipUrl}: $($dlTask.Exception.InnerException.Message)"
     }
@@ -376,99 +668,102 @@ try {
         throw "Downloaded archive does not contain main.pyw."
     }
 
-    # [3/5] Sync files cleanly to %LOCALAPPDATA%\ScreenAnnotator (preserve user config, Captures, custom favicons)
-    $sw3 = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-StepLine -Step 3 -Total 5 -Label "Syncing files cleanly" -Percent 50 -IconStr "$esc[38;5;45m$($spinFrames[0])$esc[0m" -ElapsedSec 0.0
+    # [3/5] Sync files safely to %LOCALAPPDATA%\ScreenAnnotator
+    $syncJob = Start-Job -ScriptBlock {
+        param($srcRoot, $targetDir)
+        try {
+            $procs = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue
+            foreach ($p in $procs) {
+                if ($p.CommandLine -and ($p.CommandLine -like "*ScreenAnnotator*main.pyw*")) {
+                    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Start-Sleep -Milliseconds 300
+        } catch {}
 
-    # Stop only ScreenAnnotator instances (match main.pyw command line)
-    try {
-        $procs = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue
-        foreach ($p in $procs) {
-            if ($p.CommandLine -and ($p.CommandLine -like "*ScreenAnnotator*main.pyw*")) {
-                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $targetDir, (Join-Path $targetDir "favicons"), (Join-Path $targetDir "Captures") -Force | Out-Null
+        $runtimeFiles = @("main.pyw", "overlay.py", "tools.py", "shapes.py", "toolbar.py", "storage.py", "setup_autostart.py", "requirements.txt")
+        foreach ($rf in $runtimeFiles) {
+            $s = Join-Path $srcRoot $rf
+            if (Test-Path $s) {
+                Copy-Item -Path $s -Destination (Join-Path $targetDir $rf) -Force
             }
         }
-        Start-Sleep -Milliseconds 350
-    } catch {}
-
-    New-Item -ItemType Directory -Path $AppDir, (Join-Path $AppDir "favicons"), (Join-Path $AppDir "Captures") -Force | Out-Null
-
-    $runtimeFiles = @("main.pyw", "overlay.py", "tools.py", "shapes.py", "toolbar.py", "storage.py", "setup_autostart.py", "requirements.txt")
-    foreach ($rf in $runtimeFiles) {
-        $srcFile = Join-Path $repoRoot.FullName $rf
-        if (Test-Path $srcFile) {
-            Copy-Item -Path $srcFile -Destination (Join-Path $AppDir $rf) -Force
+        $targetCfg = Join-Path $targetDir "config.json"
+        $srcCfg = Join-Path $srcRoot "config.json"
+        if (-not (Test-Path $targetCfg) -and (Test-Path $srcCfg)) {
+            Copy-Item -Path $srcCfg -Destination $targetCfg -Force
         }
-    }
-
-    # Only seed config.json on fresh install (preserve existing user config)
-    $targetCfg = Join-Path $AppDir "config.json"
-    $srcCfg = Join-Path $repoRoot.FullName "config.json"
-    if (-not (Test-Path $targetCfg) -and (Test-Path $srcCfg)) {
-        Copy-Item -Path $srcCfg -Destination $targetCfg -Force
-    }
-
-    # Copy default favicons without touching existing custom_* icons
-    $srcFavDir = Join-Path $repoRoot.FullName "favicons"
-    if (Test-Path $srcFavDir) {
-        Get-ChildItem -Path $srcFavDir -File | ForEach-Object {
-            Copy-Item -Path $_.FullName -Destination (Join-Path $AppDir ("favicons\" + $_.Name)) -Force
+        $srcFavDir = Join-Path $srcRoot "favicons"
+        if (Test-Path $srcFavDir) {
+            Get-ChildItem -Path $srcFavDir -File | ForEach-Object {
+                Copy-Item -Path $_.FullName -Destination (Join-Path $targetDir ("favicons\" + $_.Name)) -Force
+            }
         }
-    }
-    $sw3.Stop()
-    Write-StepLine -Step 3 -Total 5 -Label "Syncing files cleanly" -Percent 65 -IconStr "$esc[38;5;82m$cCheck$esc[0m" -ElapsedSec $sw3.Elapsed.TotalSeconds -Final
+    } -ArgumentList $repoRoot.FullName, $AppDir
 
-    # [4/5] Create isolated .venv & install requirements.txt
+    $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 2 -FromPct $pct -ToPct 64.0 -PollDone { $syncJob.State -ne "Running" }
+    Receive-Job $syncJob -ErrorAction Stop | Out-Null
+    Remove-Job $syncJob -Force -ErrorAction SilentlyContinue
+
+    # [4/5] Create isolated .venv & install dependencies asynchronously
     $venvDir = Join-Path $AppDir ".venv"
     $venvPy = Join-Path $venvDir "Scripts\python.exe"
     $venvPyW = Join-Path $venvDir "Scripts\pythonw.exe"
     $pipOut = Join-Path $TempRoot "pip_out.log"
     $pipErr = Join-Path $TempRoot "pip_err.log"
-
-    if (-not (Test-Path $venvPy)) {
-        $venvProc = Start-Process -FilePath $pyExe -ArgumentList "-m venv `"$venvDir`"" -PassThru -NoNewWindow -RedirectStandardOutput $pipOut -RedirectStandardError $pipErr
-        Invoke-TimedWait -Step 4 -Total 5 -Label "Creating isolated venv" -StartPct 65 -EndPct 73 -PollCondition { $venvProc.HasExited }
-        if ($venvProc.ExitCode -ne 0) {
-            throw "Failed to create virtual environment."
-        }
-    }
-
-    $pipUpProc = Start-Process -FilePath $venvPy -ArgumentList "-m pip install --upgrade pip --quiet" -PassThru -NoNewWindow -RedirectStandardOutput $pipOut -RedirectStandardError $pipErr
-    Invoke-TimedWait -Step 4 -Total 5 -Label "Upgrading pip (.venv)" -StartPct 73 -EndPct 78 -PollCondition { $pipUpProc.HasExited }
-
     $reqPath = Join-Path $AppDir "requirements.txt"
-    $pipProc = Start-Process -FilePath $venvPy -ArgumentList "-m pip install -r `"$reqPath`" --quiet" -PassThru -NoNewWindow -RedirectStandardOutput $pipOut -RedirectStandardError $pipErr
-    Invoke-TimedWait -Step 4 -Total 5 -Label "Installing dependencies (.venv)" -StartPct 78 -EndPct 90 -PollCondition { $pipProc.HasExited }
-    if ($pipProc.ExitCode -ne 0) {
+
+    $pipJob = Start-Job -ScriptBlock {
+        param($sysPy, $vDir, $vPy, $rPath, $pOut, $pErr)
+        if (-not (Test-Path $vPy)) {
+            $vp = Start-Process -FilePath $sysPy -ArgumentList "-m venv `"$vDir`"" -PassThru -NoNewWindow -Wait -RedirectStandardOutput $pOut -RedirectStandardError $pErr
+            if ($vp.ExitCode -ne 0) { throw "Failed to create virtual environment." }
+        }
+        $p1 = Start-Process -FilePath $vPy -ArgumentList "-m pip install --upgrade pip --quiet" -PassThru -NoNewWindow -Wait -RedirectStandardOutput $pOut -RedirectStandardError $pErr
+        if ($p1.ExitCode -ne 0) { throw "pip upgrade failed (exit $($p1.ExitCode))." }
+        $p2 = Start-Process -FilePath $vPy -ArgumentList "-m pip install -r `"$rPath`" --quiet" -PassThru -NoNewWindow -Wait -RedirectStandardOutput $pOut -RedirectStandardError $pErr
+        if ($p2.ExitCode -ne 0) { throw "pip install failed (exit $($p2.ExitCode))." }
+    } -ArgumentList $pyExe, $venvDir, $venvPy, $reqPath, $pipOut, $pipErr
+
+    $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 3 -FromPct $pct -ToPct 88.0 -PollDone { $pipJob.State -ne "Running" }
+    try {
+        Receive-Job $pipJob -ErrorAction Stop | Out-Null
+    } catch {
         Write-Host ""
-        Write-Host "  $esc[38;5;196m$cCross Dependency install failed. Error details:$esc[0m"
+        Write-Host "  $(Get-Rgb $cRose)$gCross Dependency install failed:$esc[0m"
         if (Test-Path $pipErr) {
             Get-Content $pipErr -Tail 15 | ForEach-Object { Write-Host "    $_" }
         }
-        throw "pip install failed with exit code $($pipProc.ExitCode)."
+        throw
+    } finally {
+        Remove-Job $pipJob -Force -ErrorAction SilentlyContinue
     }
 
-    # [5/5] Configure Auto-Start (.lnk -> .venv\Scripts\pythonw.exe) & Launch silently
-    $sw5 = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-StepLine -Step 5 -Total 5 -Label "Configuring Auto-Start & launching" -Percent 92 -IconStr "$esc[38;5;45m$($spinFrames[0])$esc[0m" -ElapsedSec 0.0
-    & $venvPy (Join-Path $AppDir "setup_autostart.py") | Out-Null
+    # [5/5] Configure Windows Auto-Start & launch silently in System Tray
+    $launchProc = Start-Process -FilePath $venvPy -ArgumentList "`"$(Join-Path $AppDir 'setup_autostart.py')`"" -PassThru -NoNewWindow
+    $pct = Invoke-StepAnimation -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -Steps $steps -StepIdx 4 -FromPct $pct -ToPct 100.0 -MinDurationMs 260 -PollDone { $launchProc.HasExited }
+    if ($launchProc.ExitCode -ne 0) {
+        throw "setup_autostart.py failed (exit $($launchProc.ExitCode))."
+    }
     if (-not (Test-Path $venvPyW)) {
         throw "Expected pythonw.exe at $venvPyW was not found."
     }
     Start-Process -FilePath $venvPyW -ArgumentList "`"$(Join-Path $AppDir 'main.pyw')`"" -WorkingDirectory $AppDir
-    $sw5.Stop()
-    Write-StepLine -Step 5 -Total 5 -Label "Configuring Auto-Start & launching" -Percent 100 -IconStr "$esc[38;5;82m$cCheck$esc[0m" -ElapsedSec $sw5.Elapsed.TotalSeconds -Final
 
-    Show-CompletionCard -AppDir $AppDir
+    Show-CompletionCard -StartRow $cardStartRow -CardWidth $cardW -MarginLeft $marginL -AppDir $AppDir
 }
 catch {
     Write-Host ""
-    Write-Host "  $esc[38;5;196m$cCross Installation failed: $($_.Exception.Message)$esc[0m"
+    Write-Host "  $(Get-Rgb $cRose)$gCross Installation failed: $($_.Exception.Message)$esc[0m"
+    Write-Host ""
     exit 1
 }
 finally {
     if ($isInteractive) {
-        Write-Host "$esc[?25h" -NoNewline
+        [Console]::Write("$esc[0m$esc[?25h")
+    } else {
+        Write-Host "$esc[0m" -NoNewline
     }
     if (Test-Path $TempRoot) {
         Remove-Item -Path $TempRoot -Recurse -Force -ErrorAction SilentlyContinue

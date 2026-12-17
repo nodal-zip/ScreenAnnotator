@@ -1,0 +1,9 @@
+Captures/
+app.log
+error.log
+__pycache__/
+.venv/
+*.pyc
+*.lnk
+.DS_Store
+Thumbs.db
